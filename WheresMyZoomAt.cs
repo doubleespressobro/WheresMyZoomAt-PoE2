@@ -1,910 +1,324 @@
 ﻿using ExileCore2;
-using System.Runtime.InteropServices;
 using System;
-using System.Numerics;
+using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using ImGuiNET;
-using ExileCore2.Shared.Helpers;
-using GameOffsets2;
-using System.Threading.Tasks;
-using System.Configuration;
 
 namespace WheresMyZoomAt;
 
 public class WheresMyZoomAt : BaseSettingsPlugin<WheresMyZoomAtSettings>
 {
-    private bool _isAdmin = false;
+    private const uint MEM_COMMIT_RESERVE = 0x3000;
+    private const uint PAGE_EXECUTE_READWRITE = 0x40;
 
-    const uint MEM_COMMIT = 0x1000;
-    const uint MEM_RESERVE = 0x2000;
-    const uint MEM_FREE = 0x00010000;
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] buffer, uint size, out int read);
 
-    const uint PAGE_EXECUTE_READWRITE = 0x40;
-    const uint PAGE_NOACCESS = 0x01;
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteProcessMemory(IntPtr process, IntPtr address, byte[] buffer, uint size, out int written);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr VirtualAllocEx(IntPtr process, IntPtr address, uint size, uint type, uint protect);
 
-    [DllImport("kernel32.dll")]
-    public static extern IntPtr OpenProcess(uint processAccess, bool bInheritHandle, int processId);
-
-    [DllImport("kernel32.dll")]
-    public static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, uint dwSize, out int lpNumberOfBytesRead);
-
-    [DllImport("kernel32.dll")]
-    public static extern bool WriteProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, uint size, out int lpNumberOfBytesWritten);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool VirtualProtectEx(IntPtr process, IntPtr address, UIntPtr size, uint protect, out uint oldProtect);
 
     [DllImport("kernel32.dll")]
-    public static extern IntPtr VirtualAllocEx(IntPtr hProcess, IntPtr lpAddress, uint dwSize, uint flAllocationType, uint flProtect);
+    private static extern bool FlushInstructionCache(IntPtr process, IntPtr address, UIntPtr size);
 
-    [DllImport("kernel32.dll")]
-    private static extern bool VirtualProtectEx(IntPtr hProcess, IntPtr lpAddress, UIntPtr dwSize, uint flNewProtect, out uint lpflOldProtect);
+    private bool _isAdmin;
+    private IntPtr processHandle;
+    private long moduleBase;
+    private long textBase;
+    private byte[] text;
+    private long cavePage;
+    private int caveUsed;
+    private readonly Dictionary<string, long> caves = new();
+    private readonly Dictionary<string, (long Address, byte[] Original, byte[] Patched)> applied = new();
+    private float writtenRadius;
 
-    [DllImport("kernel32.dll")]
-    public static extern IntPtr VirtualQueryEx(IntPtr hProcess, IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, uint dwLength);
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct MEMORY_BASIC_INFORMATION
+    private byte[] Read(long address, int size)
     {
-        public IntPtr BaseAddress;
-        public IntPtr AllocationBase;
-        public uint AllocationProtect;
-        public IntPtr RegionSize;
-        public uint State;
-        public uint Protect;
-        public uint Type;
+        var buffer = new byte[size];
+        return ReadProcessMemory(processHandle, (IntPtr)address, buffer, (uint)size, out var read) && read == size
+            ? buffer
+            : null;
     }
 
-    IntPtr baseAddress = IntPtr.Zero;
-    IntPtr baseAllocation = IntPtr.Zero;
-    nint processHandle = 0;
-    SigScanSharp SigScan;
+    private bool Write(long address, byte[] bytes) =>
+        WriteProcessMemory(processHandle, (IntPtr)address, bytes, (uint)bytes.Length, out var written)
+        && written == bytes.Length;
 
-    IntPtr FindNextFreeMemoryRegion(IntPtr startAddress, uint size)
+    private bool WriteCode(long address, byte[] bytes)
     {
-        MEMORY_BASIC_INFORMATION mbi;
-        IntPtr address = startAddress - 0x10000;
-
-        while (VirtualQueryEx(processHandle, address, out mbi, (uint)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION))) != IntPtr.Zero)
-        {
-            if (mbi.State == MEM_FREE && mbi.RegionSize.ToInt64() >= size)
-            {
-                return mbi.BaseAddress;
-            }
-
-            address = IntPtr.Add(mbi.BaseAddress, (int)mbi.RegionSize);
-        }
-
-        return IntPtr.Zero;
+        var size = (UIntPtr)bytes.Length;
+        if (!VirtualProtectEx(processHandle, (IntPtr)address, size, PAGE_EXECUTE_READWRITE, out var old)) return false;
+        var ok = Write(address, bytes);
+        VirtualProtectEx(processHandle, (IntPtr)address, size, old, out _);
+        FlushInstructionCache(processHandle, (IntPtr)address, size);
+        return ok;
     }
 
-    IntPtr FindUnusedSection(IntPtr startAddress, int maxBytesToCheck, int count)
+    private bool InitializeProcess()
     {
-        const int bufferSize = 4096;
-        byte[] buffer = new byte[bufferSize];
-        IntPtr address = startAddress;
-        int bytesRead;
+        if (text != null) return true;
 
-        while (maxBytesToCheck > 0)
-        {
-            int bytesToRead = Math.Min(bufferSize, maxBytesToCheck);
-
-            if (!ReadProcessMemory(processHandle, address, buffer, (uint)bytesToRead, out bytesRead))
-            {
-                DebugWindow.LogError("Failed to read memory. Error: " + Marshal.GetLastWin32Error());
-                break;
-            }
-
-            int zeroCount = 0;
-
-            for (int i = 0; i < bytesRead; i++)
-            {
-                if (buffer[i] == 0x00)
-                {
-                    zeroCount++;
-                    if (zeroCount == count)
-                    {
-                        return IntPtr.Add(address, i - count + 1);
-                    }
-                }
-                else
-                {
-                    zeroCount = 0;
-                }
-            }
-
-            address = IntPtr.Add(address, bytesRead);
-            maxBytesToCheck -= bytesRead;
-        }
-
-        return IntPtr.Zero;
-    }
-
-    private void InitializeProcess()
-    {
-        if (baseAddress == IntPtr.Zero)
-        {
-            baseAddress = (nint)GameController.Memory.AddressOfProcess;
+        moduleBase = GameController.Memory.AddressOfProcess;
+        if (processHandle == IntPtr.Zero)
             processHandle = OpenProcess(0x1F0FFF, false, GameController.Memory.Process.Id);
 
-            baseAllocation = AllocateMemory(baseAddress, 0x1000);
+        // Locate the .text section through the PE headers.
+        var header = Read(moduleBase, 0x1000);
+        if (header == null) return false;
+        var nt = BitConverter.ToInt32(header, 0x3C);
+        var sections = BitConverter.ToUInt16(header, nt + 6);
+        var table = nt + 24 + BitConverter.ToUInt16(header, nt + 20);
 
-            SigScan = new SigScanSharp(processHandle);
-            SigScan.SelectModule(GameController.Memory.Process.Modules[0]);
+        for (var i = 0; i < sections; i++)
+        {
+            var s = table + i * 40;
+            if (System.Text.Encoding.ASCII.GetString(header, s, 8).TrimEnd('\0') != ".text") continue;
+            textBase = moduleBase + BitConverter.ToUInt32(header, s + 12);
+            text = Read(textBase, BitConverter.ToInt32(header, s + 8));
+            break;
         }
+
+        return text != null;
     }
 
-    private IntPtr AllocateMemory(IntPtr baseAddress, uint size)
+    // Finds a signature that matches exactly once and has not changed since it was read.
+    private long Find(string name, string pattern)
     {
-        IntPtr freeRegion = FindNextFreeMemoryRegion(baseAddress, size);
-        if (freeRegion == IntPtr.Zero)
+        if (!InitializeProcess())
         {
-            DebugWindow.LogError("Failed to find a free memory region.");
-            return IntPtr.Zero;
+            DebugWindow.LogError("WheresMyZoomAt: cannot read game memory. Run the HUD as admin.");
+            return 0;
         }
 
-        DebugWindow.LogMsg("Found free memory region at: " + freeRegion.ToString("X"));
-        return VirtualAllocEx(processHandle, freeRegion, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        var count = SigScan.Find(text, pattern, out var offset);
+        if (count != 1)
+        {
+            DebugWindow.LogError($"WheresMyZoomAt: {name}: {(count == 0 ? "signature not found (game updated, or already patched - restart the game)" : "signature is ambiguous")}");
+            return 0;
+        }
+
+        var length = pattern.Split(' ').Length;
+        var live = Read(textBase + offset, length);
+        if (live == null || !live.SequenceEqual(text.Skip(offset).Take(length)))
+        {
+            DebugWindow.LogError($"WheresMyZoomAt: {name}: code already modified, restart the game.");
+            return 0;
+        }
+
+        return textBase + offset;
     }
 
-    private bool WriteValueToMemory(IntPtr address, float value)
+    // Checks the float(s) referenced by a RIP-relative operand, to be sure we hooked the right code.
+    private bool NativeValue(long displacementAddress, params float[] expected)
     {
-        byte[] valueBytes = BitConverter.GetBytes(value);
-        if (!WriteProcessMemory(processHandle, address, valueBytes, (uint)valueBytes.Length, out _))
-        {
-            DebugWindow.LogError("Failed to write value. Error: " + Marshal.GetLastWin32Error());
-            return false;
-        }
-
-        return true;
+        var disp = Read(displacementAddress, 4);
+        if (disp == null) return false;
+        var data = Read(displacementAddress + 4 + BitConverter.ToInt32(disp), expected.Length * 4);
+        return data != null && expected.Select((v, i) => Math.Abs(BitConverter.ToSingle(data, i * 4) - v) < 0.0001f).All(x => x);
     }
 
-    private bool WriteVector4ToMemory(IntPtr address, Vector4 value)
+    // One page within rel32 range of the module, handed out in 64-byte slots.
+    private long Cave()
     {
-        byte[] valueBytes = BitConverter.GetBytes(value.X)
-            .Concat(BitConverter.GetBytes(value.Y))
-            .Concat(BitConverter.GetBytes(value.Z))
-            .Concat(BitConverter.GetBytes(value.W))
-            .ToArray();
+        for (var a = (moduleBase & ~0xFFFFL) - 0x10000; cavePage == 0 && a > moduleBase - 0x70000000L && a > 0; a -= 0x10000)
+            cavePage = VirtualAllocEx(processHandle, (IntPtr)a, 0x1000, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE);
 
-        if (!WriteProcessMemory(processHandle, address, valueBytes, (uint)valueBytes.Length, out _))
-        {
-            DebugWindow.LogError("Failed to write vector. Error: " + Marshal.GetLastWin32Error());
-            return false;
-        }
-
-        return true;
+        if (cavePage == 0 || caveUsed + 64 > 0x1000) return 0;
+        caveUsed += 64;
+        return cavePage + caveUsed - 64;
     }
 
-    private bool WriteJumpToMemory(IntPtr originalAddress, long jumpOffset)
+    private static byte[] Rel32(long nextInstruction, long target) => BitConverter.GetBytes(checked((int)(target - nextInstruction)));
+
+    private static byte[] Bytes(params object[] parts) =>
+        parts.SelectMany(p => p is byte[] a ? a : new[] { Convert.ToByte(p) }).ToArray();
+
+    // Replaces `length` bytes at `address` with a jump to a cave holding `data` (at +0) and code (at +16).
+    // `body(codeAddress, dataAddress)` returns the code; a jump back to address + length is appended.
+    private void Hook(string name, long address, int length, byte[] data, Func<long, long, byte[]> body)
     {
-        return WriteJumpToMemory(originalAddress, jumpOffset, 1, false);
+        // Reuse the same slot when a patch is re-enabled.
+        if (!caves.TryGetValue(name, out var cave) && (cave = Cave()) != 0) caves[name] = cave;
+        if (cave == 0)
+        {
+            DebugWindow.LogError($"WheresMyZoomAt: {name}: could not allocate memory near the game.");
+            return;
+        }
+
+        var code = cave + 16;
+        var instructions = body(code, cave);
+        var jumpBack = code + instructions.Length;
+        if (!Write(cave, data) || !Write(code, Bytes(instructions, 0xE9, Rel32(jumpBack + 5, address + length))))
+        {
+            DebugWindow.LogError($"WheresMyZoomAt: {name}: failed to write code cave.");
+            return;
+        }
+
+        var patch = Enumerable.Repeat((byte)0x90, length).ToArray();
+        Bytes(0xE9, Rel32(address + 5, code)).CopyTo(patch, 0);
+        Patch(name, address, patch);
     }
 
-    private bool WriteJumpToMemory(IntPtr originalAddress, long jumpOffset, int nopSize, bool useCustomNOP)
+    // Writes the patch and remembers the original bytes so it can be undone.
+    private void Patch(string name, long address, byte[] patch)
     {
-        Span<byte> jumpInstruction = stackalloc byte[5];
-        jumpInstruction[0] = 0xE9;
-        BitConverter.TryWriteBytes(jumpInstruction.Slice(1, 4), (int)jumpOffset);
-
-        Span<byte> nopInstruction = stackalloc byte[nopSize];
-        if (useCustomNOP)
+        var original = Read(address, patch.Length);
+        if (original != null && WriteCode(address, patch))
         {
-
-            if (nopSize == 4)
-            {
-                nopInstruction[0] = 0x0F;
-                nopInstruction[1] = 0x1F;
-                nopInstruction[2] = 0x40;
-                nopInstruction[3] = 0x00;
-            }
-            else if (nopSize == 3)
-            {
-                nopInstruction[0] = 0x0F;
-                nopInstruction[1] = 0x1F;
-                nopInstruction[2] = 0x00;
-            }
+            applied[name] = (address, original, patch);
+            DebugWindow.LogMsg($"WheresMyZoomAt: {name} enabled.");
         }
-        else
-        {
-            for (int i = 0; i < nopSize; i++)
-            {
-                nopInstruction[i] = 0x90;
-            }
-        }
-
-        if (!WriteProcessMemory(processHandle, originalAddress, jumpInstruction.ToArray(), (uint)jumpInstruction.Length, out _))
-        {
-            DebugWindow.LogError($"Failed to write jump to memory. Error: {Marshal.GetLastWin32Error()}");
-            return false;
-        }
-
-        if (!WriteProcessMemory(processHandle, IntPtr.Add(originalAddress, jumpInstruction.Length), nopInstruction.ToArray(), (uint)nopInstruction.Length, out _))
-        {
-            DebugWindow.LogError($"Failed to write NOPs to memory. Error: {Marshal.GetLastWin32Error()}");
-            return false;
-        }
-
-        return true;
+        else DebugWindow.LogError($"WheresMyZoomAt: {name}: write failed. Error: {Marshal.GetLastWin32Error()}");
     }
 
-
-    private bool WriteMinssInstruction(IntPtr baseAddress, IntPtr patchAddress, IntPtr origAddress)
+    private void Disable(string name)
     {
-        long relativeValueAddr = baseAddress.ToInt64() - IntPtr.Add(patchAddress, 8).ToInt64();
-        long relativeJumpBackAddr = origAddress.ToInt64() + 3 - IntPtr.Add(patchAddress, 8).ToInt64();
+        if (!applied.TryGetValue(name, out var p)) return;
 
-        Span<byte> newCode = stackalloc byte[14];
-        newCode[0] = 0xF3;
-        newCode[1] = 0x0F;
-        newCode[2] = 0x5D;
-        newCode[3] = 0x0D;
+        var live = Read(p.Address, p.Patched.Length);
+        if (live == null || !live.SequenceEqual(p.Patched) || !WriteCode(p.Address, p.Original))
+        {
+            DebugWindow.LogError($"WheresMyZoomAt: {name}: could not restore, restart the game.");
+            return;
+        }
 
-        BitConverter.TryWriteBytes(newCode.Slice(4, 4), (int)relativeValueAddr);
-
-        newCode[8] = 0xE9;
-        BitConverter.TryWriteBytes(newCode.Slice(9, 4), (int)relativeJumpBackAddr);
-
-        newCode[13] = 0xC3;
-
-        return WriteProcessMemory(processHandle, patchAddress, newCode.ToArray(), (uint)newCode.Length, out _)
-            || LogWriteError();
-    }
-
-    private bool LogWriteError()
-    {
-        DebugWindow.LogError("Failed to write memory. Error: " + Marshal.GetLastWin32Error());
-        return false;
+        applied.Remove(name);
+        DebugWindow.LogMsg($"WheresMyZoomAt: {name} disabled.");
     }
 
     private void ApplyZoomPatch()
     {
-        /* 
-            .text:00000000000E67E1                 minss   xmm1, cs:Y
-            .text:00000000000E67E9                 movss   dword ptr [rdi+450h], xmm1
-            .text:00000000000E67F1
-            .text:00000000000E67F1 loc_E67F1:                              ; CODE XREF: sub_E6610+1B0↑j
-            .text:00000000000E67F1                 mov     byte ptr [rsi], 1
-        */
-
-        IntPtr zoomMemoryAllocation = FindUnusedSection(baseAddress - 0x10000, 1000, 10);
-        if (zoomMemoryAllocation == IntPtr.Zero) return;
-
-        if (!WriteValueToMemory(zoomMemoryAllocation, 30.0f)) return;
-
-        IntPtr zoomPatchAddress = IntPtr.Add(zoomMemoryAllocation, sizeof(float) + 2);
-
-        IntPtr patchAddress = (nint)SigScan.FindPattern("F3 0F 5D ? ? ? ? ? F3 0F 11 ? ? ? ? ? 41", out _);
-        if (patchAddress == IntPtr.Zero)
-        {
-            DebugWindow.LogError("Failed to find zoom patch address.");
-            return;
-        }
-
-        long relativeAddress = zoomPatchAddress.ToInt64() - IntPtr.Add(patchAddress, 5).ToInt64();
-
-        if (!WriteJumpToMemory(patchAddress, relativeAddress, 3, false)) return;
-
-        //IntPtr afterMinssAddress = IntPtr.Add(zoomPatchAddress, 5 + 3);
-        //long zoomH1RelativeAddress = zoomMemoryAllocation.ToInt64() - afterMinssAddress.ToInt64();
-
-        if (!WriteMinssInstruction(zoomMemoryAllocation, zoomPatchAddress, patchAddress)) return;
-    }
-
-    private void ApplyAtlasPatch()
-    {
-        var atlasAddress = GameController.IngameState.IngameUi.WorldMap.AtlasPanel.Address;
-        var scaleOffset = Extensions.GetOffset<ElementOffsets>(x => x.Scale);
-        var targetAddress = IntPtr.Add(new IntPtr(atlasAddress), scaleOffset);
-
-        var valueBytes = BitConverter.GetBytes(Settings.ZoomMenu.AtlasZoomValue.Value);
-
-        WriteProcessMemory(processHandle, targetAddress, valueBytes, (uint)valueBytes.Length, out _);
-    }
-
-    private void ApplyFogPatch1()
-    {
-        /*
-            .text:0000000000D8BB2C                 mov     [rsi+180h], al
-            .text:0000000000D8BB32                 movsd   xmm0, qword ptr [rbx+380h]
-            .text:0000000000D8BB3A                 mov     eax, [rbx+388h]
-            .text:0000000000D8BB40                 movsd   qword ptr [rsi+194h], xmm0
-            .text:0000000000D8BB48                 mov     [rsi+19Ch], eax
-            .text:0000000000D8BB4E                 movss   xmm0, dword ptr [rbx+110h]
-            .text:0000000000D8BB56                 movss   xmm1, dword ptr [rbx+118h] 
-        */
-
-        IntPtr fogMemoryAllocation = FindUnusedSection(baseAddress - 0x10000, 1000, 10);
-        if (fogMemoryAllocation == IntPtr.Zero) return;
-
-        IntPtr originalInstructionAddress = (nint)SigScan.FindPattern("88 83 ? ? ? ? E8 ? ? ? ? 48 8B 48 08", out _);
-        if (originalInstructionAddress == IntPtr.Zero)
-        {
-            DebugWindow.LogError("Failed to find signature #1");
-            return;
-        }
-
-        long jumpToNewCodeRelative = WriteFogPatch(fogMemoryAllocation, originalInstructionAddress, 0x301C);
-        if (jumpToNewCodeRelative == 0)
-        {
-            DebugWindow.LogError("Failed to write fog patch #1");
-            return;
-
-        }
-
-        if (!WriteJumpToMemory(originalInstructionAddress, jumpToNewCodeRelative, 1, false))
-        {
-            DebugWindow.LogError("Failed to write jump to memory #1");
-            return;
-        }
-    }
-
-    private void ApplyFogPatch2()
-    {
-        /*
-            .text:0000000000D8BABA                 mov     [rsi+160h], cl
-            .text:0000000000D8BAC0                 mov     eax, [rbx+378h]
-            .text:0000000000D8BAC6                 movsd   xmm0, qword ptr [rbx+370h]
-            .text:0000000000D8BACE                 movsd   qword ptr [rsi+174h], xmm0
-            .text:0000000000D8BAD6                 mov     [rsi+17Ch], eax
-            .text:0000000000D8BADC                 movss   xmm0, dword ptr [rbx+0F0h]
-            .text:0000000000D8BAE4                 movss   xmm1, dword ptr [rbx+0F8h]
-        */
-
-        IntPtr fogMemoryAllocation = FindUnusedSection(baseAddress - 0x10000, 1000, 10);
-        if (fogMemoryAllocation == IntPtr.Zero) return;
-
-        IntPtr originalInstructionAddress = (nint)SigScan.FindPattern("88 81 04 31 00 00", out _);
-        if (originalInstructionAddress == IntPtr.Zero)
-        {
-            DebugWindow.LogError("Failed to find signature #2");
-            return;
-        }
-
-        long jumpToNewCodeRelative = WriteFogPatch(fogMemoryAllocation, originalInstructionAddress, 0x3104);
-        if (jumpToNewCodeRelative == 0)
-        {
-            DebugWindow.LogError("Failed to write fog patch #2");
-            return;
-        }
-
-        if (!WriteJumpToMemory(originalInstructionAddress, jumpToNewCodeRelative, 1, false))
-        {
-            DebugWindow.LogError("Failed to write jump to memory #2");
-            return;
-        }
-    }
-
-    private long WriteFogPatch(IntPtr fogMemoryAllocation, IntPtr originalInstructionAddress, int memoryOffset)
-    {
-        long relativeAddress = originalInstructionAddress.ToInt64() - IntPtr.Add(fogMemoryAllocation, 9).ToInt64();
-
-        Span<byte> newCode = stackalloc byte[16];
-
-        newCode[0] = 0xC7;
-        newCode[1] = 0x83;
-
-        BitConverter.TryWriteBytes(newCode.Slice(2, 4), memoryOffset);
-
-        newCode[6] = 0x00;
-        newCode[7] = 0x00;
-        newCode[8] = 0x00;
-        newCode[9] = 0x00;
-        newCode[10] = 0xE9;
-
-        BitConverter.TryWriteBytes(newCode.Slice(11, 4), (int)relativeAddress);
-
-        newCode[15] = 0xC3;
-
-        if (!WriteProcessMemory(processHandle, fogMemoryAllocation, newCode.ToArray(), (uint)newCode.Length, out _))
-        {
-            DebugWindow.LogError($"Failed to write fog patch at offset 0x{memoryOffset:X}. Error: {Marshal.GetLastWin32Error()}");
-            return 0;
-        }
-
-        return fogMemoryAllocation.ToInt64() - (originalInstructionAddress.ToInt64() + 5);
-    }
-
-    private long WriteNoBlackBoxPatch(IntPtr patchMemoryAllocation, IntPtr originalInstructionAddress, float value)
-    {
-        if (!WriteValueToMemory(patchMemoryAllocation, value)) return 0;
-
-        IntPtr blackBoxAddress = patchMemoryAllocation;
-
-        int relativeBlackBoxAddress1 = (int)(blackBoxAddress.ToInt64() - (IntPtr.Add(patchMemoryAllocation, 8).ToInt64()) - 5);
-        int relativeBlackBoxAddress2 = (int)(blackBoxAddress.ToInt64() - (IntPtr.Add(patchMemoryAllocation, 16).ToInt64()) - 5);
-
-        long relativeReturnAddress = originalInstructionAddress.ToInt64() - (IntPtr.Add(patchMemoryAllocation, 28).ToInt64()) - 4;
-
-        Span<byte> newCode = stackalloc byte[37];
-
-        newCode[0] = 0xF3;
-        newCode[1] = 0x0F;
-        newCode[2] = 0x10;
-        newCode[3] = 0x05;
-
-        BitConverter.TryWriteBytes(newCode.Slice(4, 4), relativeBlackBoxAddress1);
-
-        newCode[8] = 0xF3;
-        newCode[9] = 0x0F;
-        newCode[10] = 0x10;
-        newCode[11] = 0x15;
-
-        BitConverter.TryWriteBytes(newCode.Slice(12, 4), relativeBlackBoxAddress2);
-
-        newCode[16] = 0xF3;
-        newCode[17] = 0x0F;
-        newCode[18] = 0x11;
-        newCode[19] = 0x91;
-
-        BitConverter.TryWriteBytes(newCode.Slice(20, 4), 0x00000264);
-
-        newCode[24] = 0x0F;
-        newCode[25] = 0x2E;
-        newCode[26] = 0x81;
-
-        BitConverter.TryWriteBytes(newCode.Slice(27, 4), 0x00000264);
-
-        newCode[31] = 0xE9;
-
-        BitConverter.TryWriteBytes(newCode.Slice(32, 4), (int)relativeReturnAddress);
-
-        newCode[36] = 0xC3;
-
-        if (!WriteProcessMemory(processHandle, IntPtr.Add(patchMemoryAllocation, 5), newCode.ToArray(), (uint)newCode.Length, out _))
-        {
-            DebugWindow.LogError($"Failed to write BlackBox patch. Error: {Marshal.GetLastWin32Error()}");
-            return 0;
-        }
-
-        return (patchMemoryAllocation.ToInt64() + 1) - (originalInstructionAddress.ToInt64());
-    }
-
-    private void ApplyNoBlackBoxPatch(float blackKillValue)
-    {
-        /*
-            .text:0000000000CAFC95 0F 2E 81 64 02 00 00                    ucomiss xmm0, dword ptr [rcx+264h]
-            .text:0000000000CAFC9C 75 09                                   jnz     short loc_CAFCA7
-            .text:0000000000CAFC9E 0F 2E 89 60 02 00 00                    ucomiss xmm1, dword ptr [rcx+260h]
-            .text:0000000000CAFCA5 74 15                                   jz      short locret_CAFCBC
-            .text:0000000000CAFCA7
-            .text:0000000000CAFCA7                         loc_CAFCA7:                             ; CODE XREF: sub_CAFC80+1C↑j
-            .text:0000000000CAFCA7 F3 0F 11 89 60 02 00 00                 movss   dword ptr [rcx+260h], xmm1
-        */
-
-        IntPtr patchMemoryAllocation = FindUnusedSection(baseAddress - 0x10000, 1000, 10);
-        if (patchMemoryAllocation == IntPtr.Zero) return;
-
-        IntPtr originalInstructionAddress = (nint)SigScan.FindPattern("0F 2E 81 64 02 00 00", out _);
-        if (originalInstructionAddress == IntPtr.Zero)
-        {
-            DebugWindow.LogError("Failed to find signature.");
-            return;
-        }
-
-        long jumpToNewCodeRelative = WriteNoBlackBoxPatch(patchMemoryAllocation, originalInstructionAddress, blackKillValue);
-        if (jumpToNewCodeRelative == 0) return;
-
-        if (!WriteJumpToMemory(originalInstructionAddress, jumpToNewCodeRelative, 4, true)) return;
-    }
-
-    private long WriteFastZoomPatch(IntPtr patchMemoryAllocation, IntPtr originalInstructionAddress)
-    {
-        long relativeReturnAddress = (originalInstructionAddress.ToInt64() + 8) - (patchMemoryAllocation.ToInt64() + 21);
-
-        Span<byte> newCode = stackalloc byte[22];
-
-        newCode[0] = 0xF3;
-        newCode[1] = 0x0F;
-        newCode[2] = 0x11;
-        newCode[3] = 0x8F;
-
-        BitConverter.TryWriteBytes(newCode.Slice(4, 4), 0x000004B0);
-
-        newCode[8] = 0xF3;
-        newCode[9] = 0x0F;
-        newCode[10] = 0x11;
-        newCode[11] = 0x8F;
-
-        BitConverter.TryWriteBytes(newCode.Slice(12, 4), 0x000004A8);
-
-        newCode[16] = 0xE9;
-
-        BitConverter.TryWriteBytes(newCode.Slice(17, 4), (int)relativeReturnAddress);
-
-        newCode[21] = 0xC3;
-
-        if (!WriteProcessMemory(processHandle, patchMemoryAllocation, newCode.ToArray(), (uint)newCode.Length, out _))
-        {
-            DebugWindow.LogError($"Failed to write Fast Zoom patch. Error: {Marshal.GetLastWin32Error()}");
-            return 0;
-        }
-
-        return patchMemoryAllocation.ToInt64() - (originalInstructionAddress.ToInt64() + 5);
-    }
-
-
-    private void ApplyFastZoomPatch()
-    {
-        /*
-            .text:0000000000132100 F3 0F 11 8F B0 04 00 00                 movss   dword ptr [rdi+4B0h], xmm1
-            .text:0000000000132108 C6 06 01                                mov     byte ptr [rsi], 1
-            .text:000000000013210B
-            .text:000000000013210B                         loc_13210B:                             ; CODE XREF: sub_131F30+192↑j
-            .text:000000000013210B                                                                 ; sub_131F30+196↑j ...
-            .text:000000000013210B 48 8B 9C 24 80 00 00 00                 mov     rbx, [rsp+78h+arg_0]
-            .text:0000000000132113
-            .text:0000000000132113                         loc_132113:                             ; CODE XREF: sub_131F30+3E↑j
-            .text:0000000000132113                                                                 ; sub_131F30+4D↑j
-            .text:0000000000132113                                                                 ; DATA XREF: ...
-            .text:0000000000132113 48 8B BC 24 88 00 00 00                 mov     rdi, [rsp+78h+arg_8]
-        */
-
-        IntPtr patchMemoryAllocation = FindUnusedSection(baseAddress - 0x10000, 1000, 10);
-        if (patchMemoryAllocation == IntPtr.Zero) return;
-
-        IntPtr originalInstructionAddress = (nint)SigScan.FindPattern("F3 0F 11 8F ? ? ? ? C6 06 01 48 8B 9C 24 ? ? ? ?", out _);
-        if (originalInstructionAddress == IntPtr.Zero)
-        {
-            DebugWindow.LogError("Failed to find signature.");
-            return;
-        }
-
-        long jumpToNewCodeRelative = WriteFastZoomPatch(patchMemoryAllocation, originalInstructionAddress);
-        if (jumpToNewCodeRelative == 0) return;
-
-        if (!WriteJumpToMemory(originalInstructionAddress, jumpToNewCodeRelative, 3, true)) return;
-    }
-
-    private long WriteIncrementalZoomPatch(IntPtr patchMemoryAllocation, IntPtr originalInstructionAddress, float value)
-    {
-        if (!WriteValueToMemory(patchMemoryAllocation, value))
-        {
-            DebugWindow.LogError("Failed to write zoom value.");
-            return 0;
-        }
-
-        IntPtr valueAddress = patchMemoryAllocation;
-
-        int relativeValueAddress = (int)(valueAddress.ToInt64() - (IntPtr.Add(patchMemoryAllocation, 8).ToInt64()) - 0x5);
-        long relativeReturnAddress = (originalInstructionAddress.ToInt64() + 3) - (patchMemoryAllocation.ToInt64() + 13);
-
-        Span<byte> newCode = stackalloc byte[14];
-
-        newCode[0] = 0xF3;
-        newCode[1] = 0x0F;
-        newCode[2] = 0x59;
-        newCode[3] = 0x0D;
-
-        BitConverter.TryWriteBytes(newCode.Slice(4, 4), relativeValueAddress);
-
-        newCode[8] = 0xE9;
-
-        BitConverter.TryWriteBytes(newCode.Slice(9, 4), (int)relativeReturnAddress);
-
-        newCode[13] = 0xC3;
-
-        if (!WriteProcessMemory(processHandle, IntPtr.Add(patchMemoryAllocation, 5), newCode.ToArray(), (uint)newCode.Length, out _))
-        {
-            DebugWindow.LogError("Failed to write zoom patch.");
-            return 0;
-        }
-
-        return (patchMemoryAllocation.ToInt64() + 5) - (originalInstructionAddress.ToInt64() + 5);
+        const string name = "Zoom";
+        if (applied.ContainsKey(name)) return;
+        // minss xmm1,[1.0] ; movss [rsi+zoom],xmm1 ; mov byte ptr [r14],1
+        var a = Find(name, "F3 0F 5D 0D ? ? ? ? F3 0F 11 8E ? ? 00 00 41 C6 06 01");
+        if (a == 0 || !NativeValue(a + 4, 1.0f)) return;
+
+        Hook(name, a, 8, BitConverter.GetBytes(30.0f),
+            (code, data) => Bytes(0xF3, 0x0F, 0x5D, 0x0D, Rel32(code + 8, data)));
     }
 
     private void ApplyIncrementalZoomPatch()
     {
-        /*
-            .text:00000000001320E4 F3 0F 59 0D 54 82 4E 02                 mulss   xmm1, cs:dword_261A340
-            .text:00000000001320EC F3 0F 58 8F B0 04 00 00                 addss   xmm1, dword ptr [rdi+4B0h]
-            .text:00000000001320F4 F3 0F 5F C8                             maxss   xmm1, xmm0
-        */
+        const string name = "Zoom step";
+        if (applied.ContainsKey(name)) return;
+        // mulss xmm1,[0.2] ; addss xmm1,[rsi+zoom] ; maxss xmm1,xmm0
+        var a = Find(name, "F3 0F 59 0D ? ? ? ? F3 0F 58 8E ? ? 00 00 F3 0F 5F C8");
+        if (a == 0 || !NativeValue(a + 4, 0.2f)) return;
 
-        IntPtr patchMemoryAllocation = FindUnusedSection(baseAddress - 0x10000, 1000, 10);
-        if (patchMemoryAllocation == IntPtr.Zero) return;
-
-        IntPtr originalInstructionAddress = (nint)SigScan.FindPattern("F3 0F 59 0D ? ? ? ? F3 0F 58 8F ? ? ? ? F3 0F 5F", out _);
-        if (originalInstructionAddress == IntPtr.Zero)
-        {
-            DebugWindow.LogError("Failed to find signature.");
-            return;
-        }
-
-        long jumpToNewCodeRelative = WriteIncrementalZoomPatch(patchMemoryAllocation, originalInstructionAddress, 0.5f);
-        if (jumpToNewCodeRelative == 0) return;
-
-        if (!WriteJumpToMemory(originalInstructionAddress, jumpToNewCodeRelative, 3, true))
-        {
-            DebugWindow.LogError("Failed to write jump to memory.");
-            return;
-        }
+        Hook(name, a, 8, BitConverter.GetBytes(0.5f),
+            (code, data) => Bytes(0xF3, 0x0F, 0x59, 0x0D, Rel32(code + 8, data)));
     }
 
-    private long WriteNoSmoothPatch(IntPtr patchMemoryAllocation, IntPtr originalInstructionAddress)
+    private void ApplyFastZoomPatch()
     {
-        long relativeReturnAddress = originalInstructionAddress.ToInt64() - patchMemoryAllocation.ToInt64();
+        const string name = "Instant zoom";
+        if (applied.ContainsKey(name)) return;
+        // movss [rbx+zoom],xmm1 -> movss [rbx+zoom],xmm6 (store the target value directly)
+        var a = Find(name, "F3 0F 11 8B ? ? 00 00 EB ? F3 0F 10 25 ? ? ? ? 0F 28 DE");
+        if (a == 0) return;
 
-        Span<byte> newCode = stackalloc byte[10];
-
-        newCode[0] = 0x0F;
-        newCode[1] = 0x1F;
-        newCode[2] = 0x40;
-        newCode[3] = 0x00;
-
-        newCode[4] = 0xE9;
-
-        BitConverter.TryWriteBytes(newCode.Slice(5, 4), (int)relativeReturnAddress);
-
-        newCode[9] = 0xC3;
-
-        if (!WriteProcessMemory(processHandle, patchMemoryAllocation, newCode.ToArray(), (uint)newCode.Length, out _))
+        var before = Read(a - 41, 41);
+        var here = Read(a + 4, 4);
+        if (before == null || here == null
+            || !before.Skip(37).SequenceEqual(new byte[] { 0xF3, 0x0F, 0x58, 0xCA }) // addss xmm1,xmm2
+            || !before.Skip(4).Take(4).SequenceEqual(here))                         // same zoom field
         {
-            DebugWindow.LogError("Failed to write NoSmooth patch.");
-            return 0;
+            DebugWindow.LogError($"WheresMyZoomAt: {name}: surrounding code changed.");
+            return;
         }
 
-        return patchMemoryAllocation.ToInt64() - (originalInstructionAddress.ToInt64() + 5);
+        Patch(name, a + 3, new byte[] { 0xB3 });
     }
 
-    private void ApplyNoSmoothPatch()
+    private void ApplyBrightnessPatch()
     {
-        /*
-            .text:00000000000DD330                 movss   dword ptr [rax], xmm0
-            .text:00000000000DD334                 cmp     byte ptr [rdi+498h], 0
-            .text:00000000000DD33B                 jz      short loc_DD34D
-            .text:00000000000DD33D                 cmp     byte ptr [rdi+494h], 0
-            .text:00000000000DD344                 jnz     short loc_DD34D
-            .text:00000000000DD346                 mov     byte ptr [rdi+498h], 0
-       */
+        const string name = "Light radius";
+        if (applied.ContainsKey(name)) return;
+        // mulss xmm15,[800.0] ; addss xmm10,xmm7
+        var a = Find(name, "F3 44 0F 59 3D ? ? ? ? F3 44 0F 58 D7 48 8D 44 24 ? 48 8B CB");
+        if (a == 0 || !NativeValue(a + 5, 800.0f)) return;
 
-        IntPtr patchMemoryAllocation = FindUnusedSection(baseAddress - 0x10000, 1000, 10);
-        if (patchMemoryAllocation == IntPtr.Zero) return;
-
-        IntPtr originalInstructionAddress = (nint)SigScan.FindPattern("F3 0F 11 00 80 BF ? ? 00 00 00", out _);
-        if (originalInstructionAddress == IntPtr.Zero)
-        {
-            DebugWindow.LogError("Failed to find signature.");
-            return;
-        }
-
-
-        long jumpToNewCodeRelative = WriteNoSmoothPatch(patchMemoryAllocation, originalInstructionAddress);
-        if (jumpToNewCodeRelative == 0) return;
-
-        if (!WriteJumpToMemory(originalInstructionAddress, jumpToNewCodeRelative, 4, true))
-        {
-            DebugWindow.LogError("Failed to write jump to memory.");
-            return;
-        }
+        writtenRadius = Settings.QOLMenu.LightRadius.Value;
+        Hook(name, a, 9, BitConverter.GetBytes(writtenRadius),
+            (code, data) => Bytes(0xF3, 0x44, 0x0F, 0x59, 0x3D, Rel32(code + 9, data)));
     }
 
-    public long WriteBrightnessPatch(IntPtr patchMemoryAllocation, IntPtr originalInstructionAddress, float value)
+    private void ApplyBrightnessHeight()
     {
-        if (!WriteValueToMemory(patchMemoryAllocation, value))
-        {
-            DebugWindow.LogError("Failed to write brightness value.");
-            return 0;
-        }
+        const string name = "Light height";
+        if (applied.ContainsKey(name)) return;
+        // movdqa xmm0,[light vector]
+        var a = Find(name, "66 0F 6F 05 ? ? ? ? 4C 8D 44 24 ? 48 8D 54 24 ? 48 8D 4C 24 ? 0F 11 44 24 ?");
+        if (a == 0 || !NativeValue(a + 4, -22.5f, -83.5f, -100.0f, 0.0f)) return;
 
-        IntPtr valueAddress = patchMemoryAllocation;
-
-        int relativeValueAddress = (int)(valueAddress.ToInt64() - IntPtr.Add(patchMemoryAllocation, 14).ToInt64());
-        long relativeReturnAddress = (originalInstructionAddress.ToInt64() + 5) - (patchMemoryAllocation.ToInt64() + 15);
-
-        Span<byte> newCode = stackalloc byte[15];
-
-        newCode[0] = 0xF3;
-        newCode[1] = 0x44;
-        newCode[2] = 0x0F;
-        newCode[3] = 0x59;
-        newCode[4] = 0x3D;
-
-        BitConverter.TryWriteBytes(newCode.Slice(5, 4), relativeValueAddress);
-
-        newCode[9] = 0xE9;
-
-        BitConverter.TryWriteBytes(newCode.Slice(10, 4), (int)relativeReturnAddress);
-
-        newCode[14] = 0xC3;
-
-        if (!WriteProcessMemory(processHandle, IntPtr.Add(patchMemoryAllocation, 5), newCode.ToArray(), (uint)newCode.Length, out _))
-        {
-            DebugWindow.LogError("Failed to write brightness patch.");
-            return 0;
-        }
-
-        return patchMemoryAllocation.ToInt64() - originalInstructionAddress.ToInt64();
+        var vector = new[] { -22.5f, -83.5f, -1000.0f, 0.0f }.SelectMany(BitConverter.GetBytes).ToArray();
+        Hook(name, a, 8, vector,
+            (code, data) => Bytes(0x0F, 0x10, 0x05, Rel32(code + 7, data))); // movups xmm0,[data]
     }
 
-    public void ApplyBrightnessPatch(float value)
+    private void ApplyMaphack()
     {
-        /*
-            .text:0000000000E4B999 F3 44 0F 59 3D 56 D5 CE 01                          mulss   xmm15, cs:dword_2B38EF8
-            .text:0000000000E4B9A2 F3 44 0F 58 D7                                      addss   xmm10, xmm7
-            .text:0000000000E4B9A7 48 8D 44 24 30                                      lea     rax, [rsp+140h+var_110]
-            .text:0000000000E4B9AC 48 8B CB                                            mov     rcx, rbx
-            .text:0000000000E4B9AF F3 0F 10 8B 7C 02 00 00                             movss   xmm1, dword ptr [rbx+27Ch]
-            .text:0000000000E4B9B7 F3 45 0F 58 D9                                      addss   xmm11, xmm9
-        */
+        const string name = "Maphack";
+        if (applied.ContainsKey(name)) return;
+        // Invert the visibility_fully_revealed branch: je -> jne
+        var a = Find(name, "74 ? 0F 28 C7 EB ? 41 0F 28 C0 F3 0F 11 85 ? ? ? ? 45 33 C0 BA 19 00 00 00 48 8D 0D ? ? ? ?");
+        if (a == 0) return;
 
-        IntPtr patchMemoryAllocation = FindUnusedSection(baseAddress - 0x10000, 1000, 10);
-        if (patchMemoryAllocation == IntPtr.Zero) return;
-
-        IntPtr originalInstructionAddress = (nint)SigScan.FindPattern("F3 44 0F 59 3D ? ? ? ? F3 44 0F 58 D7", out _);
-        if (originalInstructionAddress == IntPtr.Zero)
+        var code = Read(a, 34);
+        var flag = code == null ? null : Read(a + 34 + BitConverter.ToInt32(code, 30), 26);
+        if (flag == null || code[1] != 5 || code[6] != 4
+            || System.Text.Encoding.ASCII.GetString(flag) != "visibility_fully_revealed\0")
         {
-            DebugWindow.LogError("Failed to find signature.");
+            DebugWindow.LogError($"WheresMyZoomAt: {name}: surrounding code changed.");
             return;
         }
 
-        long jumpToNewCodeRelative = WriteBrightnessPatch(patchMemoryAllocation, originalInstructionAddress, value);
-        if (jumpToNewCodeRelative == 0) return;
-
-        if (!WriteJumpToMemory(originalInstructionAddress, jumpToNewCodeRelative, 4, false))
-        {
-            DebugWindow.LogError("Failed to write jump to memory.");
-            return;
-        }
+        Patch(name, a, new byte[] { 0x75 });
     }
 
-    public long WriteBrightnessHeight(IntPtr patchMemoryAllocation, IntPtr originalInstructionAddress)
-    {
-        if (!WriteVector4ToMemory(patchMemoryAllocation, new Vector4(-22.5f, -83.5f, -1000.0f, 0.0f)))
-        {
-            DebugWindow.LogError("Failed to write brightness height value.");
-            return 0;
-        }
-
-        IntPtr valueAddress = patchMemoryAllocation;
-
-        IntPtr addressAfterInstruction = IntPtr.Add(patchMemoryAllocation, 16 + 7);
-        int relativeValueAddress = (int)(valueAddress.ToInt64() - addressAfterInstruction.ToInt64());
-
-        Span<byte> newCode = stackalloc byte[13];
-
-        newCode[0] = 0x0F;
-        newCode[1] = 0x10;
-        newCode[2] = 0x05;
-
-        BitConverter.TryWriteBytes(newCode.Slice(3, 4), relativeValueAddress);
-
-        newCode[7] = 0xE9;
-
-        long relativeReturnAddress = (originalInstructionAddress.ToInt64() + 5 + 3) - (IntPtr.Add(patchMemoryAllocation, 16 + 12).ToInt64());
-
-        BitConverter.TryWriteBytes(newCode.Slice(8, 4), (int)relativeReturnAddress);
-
-        newCode[12] = 0xC3;
-
-        if (!WriteProcessMemory(processHandle, IntPtr.Add(patchMemoryAllocation, 16), newCode.ToArray(), (uint)newCode.Length, out _))
-        {
-            DebugWindow.LogError("Failed to write patch with movaps.");
-            return 0;
-        }
-
-        return (patchMemoryAllocation.ToInt64() + 6) - (originalInstructionAddress.ToInt64() - 5);
-
-
-    }
-
-    public void ApplyBrightnessHeight()
-    {
-        /*
-            .text:0000000000E4B96B 66 0F 6F 05 CD EF CE 01                             movdqa  xmm0, cs:xmmword_2B3A940
-            .text:0000000000E4B973 4C 8D 44 24 50                                      lea     r8, [rsp+140h+var_F8+8]
-            .text:0000000000E4B978 48 8D 54 24 30                                      lea     rdx, [rsp+140h+var_110]
-            .text:0000000000E4B97D 48 8D 4C 24 60                                      lea     rcx, [rsp+140h+var_E0]                                                                                          
-        */
-
-        IntPtr patchMemoryAllocation = FindUnusedSection(baseAddress - 0x10000, 1000, 10);
-        if (patchMemoryAllocation == IntPtr.Zero) return;
-
-        IntPtr originalInstructionAddress = (nint)SigScan.FindPattern("66 0F 6F 05 ? ? ? ? 4C 8D 44 24 ? 48 8D 54 24 ? 48 8D 4C 24 ?", out _);
-        if (originalInstructionAddress == IntPtr.Zero)
-        {
-            DebugWindow.LogError("Failed to find signature.");
-            return;
-        }
-
-        long jumpToNewCodeRelative = WriteBrightnessHeight(patchMemoryAllocation, originalInstructionAddress);
-        if (jumpToNewCodeRelative == 0) return;
-
-        if (!WriteJumpToMemory(originalInstructionAddress, jumpToNewCodeRelative, 3, true))
-        {
-            DebugWindow.LogError("Failed to write jump to memory.");
-            return;
-        }
-    }
-
+    // Applies slider changes while light radius is enabled.
     public override void Tick()
     {
-        if (Settings.ZoomMenu.KeepAtlasZoom)
-        {
-            if (GameController.IngameState.IngameUi.WorldMap.AtlasPanel.Scale != Settings.ZoomMenu.AtlasZoomValue)
-            {
-                ApplyAtlasPatch();
-            }
-        }
+        var radius = Settings.QOLMenu.LightRadius.Value;
+        if (radius != writtenRadius && applied.ContainsKey("Light radius")
+            && Write(caves["Light radius"], BitConverter.GetBytes(radius)))
+            writtenRadius = radius;
     }
 
     public override void OnLoad()
     {
-        if(baseAddress == IntPtr.Zero)
-        {
-            InitializeProcess();
-        }
+        _isAdmin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
 
-        Settings.ZoomMenu.EnableZoom.OnPressed = () =>
-        {
-            ApplyZoomPatch();
-        };
+        Action fastZoom = () => { ApplyIncrementalZoomPatch(); ApplyFastZoomPatch(); };
+        Action brightness = () => { ApplyBrightnessPatch(); ApplyBrightnessHeight(); };
 
-        if (Settings.ZoomMenu.EnableZoomAtLaunch)
-        {
-            ApplyZoomPatch();
-        }
+        Settings.ZoomMenu.EnableZoom.OnPressed = ApplyZoomPatch;
+        Settings.ZoomMenu.DisableZoom.OnPressed = () => Disable("Zoom");
+        Settings.ZoomMenu.EnableFastZoom.OnPressed = fastZoom;
+        Settings.ZoomMenu.DisableFastZoom.OnPressed = () => { Disable("Zoom step"); Disable("Instant zoom"); };
+        Settings.QOLMenu.EnableBrightness.OnPressed = brightness;
+        Settings.QOLMenu.DisableBrightness.OnPressed = () => { Disable("Light radius"); Disable("Light height"); };
+        Settings.MaphackMenu.EnableMaphack.OnPressed = ApplyMaphack;
+        Settings.MaphackMenu.DisableMaphack.OnPressed = () => Disable("Maphack");
 
-        Settings.ZoomMenu.EnableAtlasZoom.OnPressed = () =>
-        {
-            ApplyAtlasPatch();
-        };
+        InitializeProcess();
 
-        if (Settings.ZoomMenu.EnableAtlasZoomAtLaunch)
-        {
-            ApplyAtlasPatch();
-        }
-
-        Settings.ZoomMenu.EnableFastZoom.OnPressed = () =>
-        {
-            ApplyIncrementalZoomPatch();
-            ApplyFastZoomPatch();
-        };
-
-        if (Settings.ZoomMenu.EnableFastZoomAtLaunch)
-        {
-            ApplyIncrementalZoomPatch();
-            ApplyFastZoomPatch();
-        }
-
-        Settings.QOLMenu.EnableNoFog.OnPressed = () =>
-        {
-            ApplyFogPatch1();
-            ApplyFogPatch2();
-        };
-
-        if (Settings.QOLMenu.EnableNoFogAtLaunch)
-        {
-            ApplyFogPatch1();
-            ApplyFogPatch2();
-        }
-
-        Settings.QOLMenu.EnableNoBlackBox.OnPressed = () =>
-        {
-            ApplyNoBlackBoxPatch(50000.0f);
-        };
-
-        if (Settings.QOLMenu.EnableNoFogAtLaunch)
-        {
-            ApplyNoBlackBoxPatch(50000.0f);
-        }
-
-        Settings.QOLMenu.EnableBrightness.OnPressed = () =>
-        {
-            ApplyBrightnessPatch(10000.0f);
-            ApplyBrightnessHeight();
-        };
-
-        if (Settings.QOLMenu.EnableBrightnessAtLaunch)
-        {
-            ApplyBrightnessPatch(10000.0f);
-            ApplyBrightnessHeight();
-        }
-
-        if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
-        {
-            _isAdmin = true;
-        }
+        if (Settings.ZoomMenu.EnableZoomAtLaunch) ApplyZoomPatch();
+        if (Settings.ZoomMenu.EnableFastZoomAtLaunch) fastZoom();
+        if (Settings.QOLMenu.EnableBrightnessAtLaunch) brightness();
+        if (Settings.MaphackMenu.EnableMaphackAtLaunch) ApplyMaphack();
     }
 
     public override void Render()
